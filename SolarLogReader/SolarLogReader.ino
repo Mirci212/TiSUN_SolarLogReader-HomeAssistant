@@ -27,7 +27,7 @@
 #include "secrets.h"
 #include "fields.h"
 
-#define FW_VERSION "2026-11-13-wdt"
+#define FW_VERSION "2026-11-21-r5"
 
 // Aktuelle Monats-Datei, z.B. WE2611.DAT. Wird per NTP bestimmt.
 String currentLogFile;
@@ -71,12 +71,13 @@ String nowIso();
 String measIsoFromLine(const String& clean);
 uint32_t loadLinesTotal();
 void saveLinesTotal(uint32_t v);
-void rotateIfPublished(uint32_t fileSize, uint32_t lastPos);
+void rotateIfPublished(uint32_t fileSize, uint32_t lastPos, bool sizeStable);
 String firstLineOfFile();
 time_t recordTimeFromLine(const String& line);
 void setupTime();
-String monthFilenameFor(time_t t);
-String activeLogFile();
+bool localNow(struct tm &out);
+String monthFilenameForLocal();
+String newestLogFileOnCard();
 bool isLogFile(const String& name);
 void cleanupOldMonthFiles(const String& keep);
 void updateActiveFile();
@@ -107,12 +108,10 @@ String lastLineOfFile();
 // linesTotal muss deshalb in den freien Bereich 5..31, sonst ueberschreibt
 // es die Feld-Config (Namen/Units kaputt).
 #define EEPROM_LINES_ADDR 8
-// Tagesdatei: Es wird nur der heutige Tag behalten. Beim ersten Lesen nach
-// einem Tageswechsel werden alle Zeilen frueherer Tage geloescht - auch
-// ungelesene, denn der Nutzer will nur 1 Tag. Die Datei wird ueber eine
-// Temp-Datei neu geschrieben und in denselben Verzeichnis-Eintrag
-// zurueckkopiert (kein remove(), damit der Regler die Datei nicht unter den
-// Fuessen verliert). Datum steht in Spalte 0 = MMDD, Spalte 1 = HHMM.
+// Tagesdatei: Es wird nur der heutige Tag behalten. Sobald alle Zeilen
+// gelesen sind und die erste Zeile der Datei von gestern ist, wird die Datei
+// EINMAL geleert (O_TRUNC, kein Neu-Schreiben/Kopieren). Datum steht in
+// Spalte 0 = MMDD, Spalte 1 = HHMM.
 // Der 1,5-GB-Notausgang (MAX_FILE_SIZE_BYTES) bleibt zusaetzlich bestehen.
 
 // Wie oft die letzte Zeile der Datei geprueft wird (unabhaengig von lastPos).
@@ -185,6 +184,7 @@ uint32_t linesTotal = 0;
 String lastRefreshIso = "";
 String lastMeasIso = "";
 String lastTailLine = "";   // zuletzt gemeldete letzte Datei-Zeile
+bool tailPartialWarned = false;  // Warnung "halbe Zeile" nur einmal loggen
 bool tailPublishPending = true;  // nach Reconnect/Config einmal neu senden
 uint32_t lastLinesSavedAt = 0;
 
@@ -197,6 +197,9 @@ uint32_t sdBackoff = 15000UL;
 uint32_t lastSdOkMs = 0;   // letzter erfolgreicher SD.open() (Selbstheilung)
 uint32_t lastCompactDay = 0; // YYYYMMDD, an dem zuletzt auf "nur heute" gekuerzt wurde
 uint32_t nextCompactMs = 0;  // Retry nach fehlgeschlagener Kompaktierung
+// Dateigroesse seit dem letzten Poll unveraendert? Nur dann darf geleert
+// werden - sonst kann der Regler mitten in seinen Satz schreiben.
+bool fileSizeStable = false;
 
 // ---------- Globale Objekte ----------
 WiFiClient espClient;
@@ -207,6 +210,9 @@ volatile unsigned long spiBlockoutUntil = 0;
 // Pegelwechsel auf CS_SENSE den Blockout nicht verlaengern. Sonst verschiebt
 // sich der naechste Leseversuch immer weiter nach hinten.
 volatile bool busOwned = false;
+// Der Regler hat seit dem letzten Leseversuch auf die Karte zugegriffen ->
+// sofort lesen, sobald der Bus wieder frei ist (nicht erst im 10-s-Takt).
+volatile bool csSawFall = false;
 
 void ICACHE_RAM_ATTR hangWatchdogCb() {
   if (lastLoopMs != 0 && (millis() - lastLoopMs) > HANG_RESET_MS) {
@@ -215,7 +221,7 @@ void ICACHE_RAM_ATTR hangWatchdogCb() {
 }
 
 void ICACHE_RAM_ATTR onCsSenseFall() {
-  if (!busOwned) spiBlockoutUntil = millis() + 20000UL;
+  if (!busOwned) { spiBlockoutUntil = millis() + 20000UL; csSawFall = true; }
 }
 
 // ---------- WLAN ----------
@@ -908,16 +914,28 @@ String firstLineOfFile() {
   File f = SD.open(currentLogFile.c_str(), FILE_READ);
   if (!f) return String("");
   if (f.size() == 0) { f.close(); return String(""); }
-  String line;
-  line.reserve(200);
+  char buf[201];
   uint16_t n = 0;
+  bool started = false;
+  // Nach dem taeglichen Leeren schreibt der Regler an seiner alten Position
+  // weiter -> vor der ersten echten Zeile stehen Null-Bytes. Ohne dieses
+  // Ueberspringen liefert die Funktion immer "" und die Datei wird nie
+  // wieder geleert (genau der Fehler, der das Tages-Leeren nach 1x stoppte).
   while (f.available() && n < 200) {
-    char c = (char)f.read();
-    if (c == '\r' || c == '\n') break;
-    line += c;
-    n++;
+    int ci = f.read();
+    if (ci < 0) break;
+    char c = (char)ci;
+    if (c == 0) continue;                    // Luecke vom Regler
+    if (c == '\r' || c == '\n') {
+      if (!started) continue;                // Leerzeilen am Anfang
+      break;
+    }
+    started = true;
+    buf[n++] = c;
   }
   f.close();
+  buf[n] = '\0';
+  String line = String(buf);
   line.trim();
   if (line.indexOf(';') < 0) return String("");
   return line;
@@ -973,117 +991,70 @@ void saveLinesTotal(uint32_t v) {
   EEPROM.commit();
 }
 
-// Behaelt nur die Zeilen des heutigen Tages. Aeltere Tage werden geloescht,
-// auch wenn sie noch nicht per MQTT raus sind - der Nutzer will nur 1 Tag.
-// Die Datei wird ueber eine Temp-Datei neu geschrieben und danach in
-// denselben Verzeichnis-Eintrag zurueckkopiert (kein remove(), damit der
-// Regler die Datei nicht unter den Fuessen verliert).
-bool compactToToday(int day, int month) {
-  File in = SD.open(currentLogFile.c_str(), FILE_READ);
-  if (!in) return false;
-  String tmp = currentLogFile.substring(0, currentLogFile.length() - 3) + "TMP";
-  SD.remove(tmp.c_str());
-  File out = SD.open(tmp.c_str(), FILE_WRITE);
-  if (!out) { in.close(); return false; }
-
-  uint16_t n = 0;
-  uint32_t kept = 0, dropped = 0;
-  while (in.available()) {
-    int c = in.read();
-    if (c < 0) break;
-    if (c == '\n') {
-      if (n > 0) {
-        lineBuf[n] = 0;
-        int mmdd = atoi(lineBuf);          // MMDD, z.B. 1114 = 14.11.
-        if ((mmdd / 100) == month && (mmdd % 100) == day) {
-          out.write((const uint8_t*)lineBuf, n);
-          out.write('\n');
-          kept++;
-        } else {
-          dropped++;
-        }
-      }
-      n = 0;
-      yield();
-      continue;
+// Einmal pro Tag: Die Datei leeren, damit nur der heutige Tag drauf bleibt.
+// Bewusst KEIN Neu-Schreiben ueber eine Temp-Datei: FILE_WRITE haengt in
+// dieser SD-Bibliothek immer am Dateiende an (O_READ|O_WRITE|O_CREAT, kein
+// O_TRUNC) - ein "Zurueckkopieren" laesst die alten Daten stehen und
+// verdoppelt die Datei bei jedem Lauf. Darum hier O_TRUNC: der
+// Verzeichnis-Eintrag bleibt, nur der Inhalt wird frei.
+bool clearLogFileForNewDay() {
+  Serial.print(F("[SD] Tageswechsel, leere Datei: "));
+  Serial.println(currentLogFile);
+  File f = SD.open(currentLogFile.c_str(), O_READ | O_WRITE | O_TRUNC);
+  if (f) {
+    f.close();
+  } else {
+    // Fallback: manche Karten verweigern O_TRUNC -> neu anlegen
+    if (SD.exists(currentLogFile.c_str()) && !SD.remove(currentLogFile.c_str())) {
+      Serial.println(F("[SD] Datei liess sich nicht leeren"));
+      return false;
     }
-    if (c == '\r') continue;
-    if (n < LINE_BUF_SIZE) lineBuf[n++] = (char)c;
-  }
-  if (n > 0) {
-    lineBuf[n] = 0;
-    int mmdd = atoi(lineBuf);
-    if ((mmdd / 100) == month && (mmdd % 100) == day) {
-      out.write((const uint8_t*)lineBuf, n);
-      out.write('\n');
-      kept++;
-    } else {
-      dropped++;
+    f = SD.open(currentLogFile.c_str(), FILE_WRITE);
+    if (!f) {
+      Serial.println(F("[SD] Datei liess sich nicht neu anlegen"));
+      return false;
     }
+    f.close();
   }
-  in.close();
-  out.close();
-
-  // Zurueck in denselben Verzeichnis-Eintrag kopieren (FILE_WRITE kuerzt).
-  File src = SD.open(tmp.c_str(), FILE_READ);
-  if (!src) { SD.remove(tmp.c_str()); return false; }
-  File dst = SD.open(currentLogFile.c_str(), FILE_WRITE);
-  if (!dst) { src.close(); SD.remove(tmp.c_str()); return false; }
-  uint16_t written = 0;
-  while (src.available()) {
-    int c = src.read();
-    if (c < 0) break;
-    dst.write((uint8_t)c);
-    if ((++written & 0x7F) == 0) yield();
-  }
-  src.close();
-  dst.close();
-  SD.remove(tmp.c_str());
-
   saveReadPosition(0);
   lastTailLine = "";
   tailPublishPending = true;
-  Serial.print(F("[SD] Tageswechsel: "));
-  Serial.print(kept);
-  Serial.print(F(" Zeilen behalten, "));
-  Serial.print(dropped);
-  Serial.println(F(" geloescht"));
-  String msg = String("{\"cleared\":\"") + currentLogFile + "\",\"reason\":\"day\",\"kept\":" + String(kept) +
-               ",\"dropped\":" + String(dropped) + "}";
-  mqtt.publish(MQTT_TOPIC_STATUS, msg.c_str(), false);
+  mqtt.publish(MQTT_TOPIC_STATUS, "{\"cleared\":\"day\"}", false);
+  Serial.println(F("[SD] Datei ist leer, Position=0"));
   return true;
 }
 
-// Einmal pro Tag: Die Datei auf den heutigen Tag kuerzen. Das passiert
-// absichtlich auch dann, wenn die Leseposition noch nicht am Dateiende ist:
-// Die alten Tage sollen weg, nicht erst nach dem kompletten Rueckstand.
-void rotateIfPublished(uint32_t fileSize, uint32_t lastPos) {
-  (void)fileSize;
-  (void)lastPos;
-  time_t now = time(nullptr);
-  if (now < 1600000000) return;              // kein NTP -> kein Tageswechsel
-  struct tm *lt = localtime(&now);
-  if (!lt) return;
-  struct tm nowTm = *lt;
-  uint32_t today = (uint32_t)(nowTm.tm_year + 1900) * 10000UL +
-                   (uint32_t)(nowTm.tm_mon + 1) * 100UL +
-                   (uint32_t)nowTm.tm_mday;
+// Einmal pro Tag: Datei leeren, sobald alles gelesen ist.
+// Nur bei lastPos >= fileSize: sonst wuerden noch nicht gesendete Zeilen
+// verschwinden. Genau das hat die Karte zerlegt.
+void rotateIfPublished(uint32_t fileSize, uint32_t lastPos, bool sizeStable) {
+  // Nur leeren, wenn die Datei seit dem letzten Poll nicht gewachsen ist:
+  // sonst kann der Regler genau in seinen Satz schreiben.
+  if (!sizeStable) return;
+  if (lastPos < fileSize) return;            // Rueckstand: erst lesen
+  struct tm lt;
+  if (!localNow(lt)) return;                 // kein NTP -> kein Tageswechsel
+  uint32_t today = (uint32_t)(lt.tm_year + 1900) * 10000UL +
+                   (uint32_t)(lt.tm_mon + 1) * 100UL +
+                   (uint32_t)lt.tm_mday;
   if (lastCompactDay == today) return;
   if (nextCompactMs != 0 && (int32_t)(millis() - nextCompactMs) < 0) return;
 
   String first = firstLineOfFile();
-  if (first.length() == 0) { lastCompactDay = today; return; }
+  if (first.length() == 0) return;           // Datei leer -> nichts zu tun
   int mmdd = atoi(first.c_str());
-  if ((mmdd / 100) == nowTm.tm_mon + 1 && (mmdd % 100) == nowTm.tm_mday) {
-    lastCompactDay = today;
+  // Unsinn (leer/0/Text) nie als "nicht heute" deuten - sonst wird die Datei
+  // bei einem Lesefehler geleert.
+  if (mmdd < 101 || mmdd > 1231) return;
+  if ((mmdd / 100) == lt.tm_mon + 1 && (mmdd % 100) == lt.tm_mday) {
+    lastCompactDay = today;                  // erste Zeile ist schon heute
     return;
   }
-  Serial.println(F("[SD] Tageswechsel: alte Zeilen werden entfernt"));
-  if (compactToToday(nowTm.tm_mday, nowTm.tm_mon + 1)) {
+  if (clearLogFileForNewDay()) {
     lastCompactDay = today;
     nextCompactMs = 0;
   } else {
-    nextCompactMs = millis() + 60000UL;
+    nextCompactMs = millis() + 600000UL;     // in 10 min erneut, kein Dauerlauf
   }
 }
 
@@ -1141,9 +1112,15 @@ void publishTelemetry(uint32_t fileSize, uint32_t lastPos) {
 void publishTelemetryThrottled(uint32_t size, uint32_t pos) {
   static uint32_t lastMs = 0;
   static bool init = false;
-  if (init && (millis() - lastMs < TELEMETRY_MS)) return;
+  static uint32_t lastPosSent = 0xFFFFFFFFUL;
+  // Position hat sich bewegt -> sofort senden. Sonst zeigt HA die Position
+  // von VOR dem Lesen (bis zu 20 min alt) und es sieht aus, als haenge der
+  // Leser.
+  bool moved = (pos != lastPosSent);
+  if (init && !moved && (millis() - lastMs < TELEMETRY_MS)) return;
   init = true;
   lastMs = millis();
+  lastPosSent = pos;
   publishTelemetry(size, pos);
 }
 
@@ -1232,6 +1209,20 @@ void dropField(uint8_t i, const String& tok) {
   f.pruned = true;
 }
 
+// Der Regler setzt das CR erst mit dem NAECHSTEN Satz. Der neueste Satz steht
+// deshalb ohne Trenner am Dateiende, ist aber fertig (endet mit ';').
+// Echte Schreib-Fragmente (mitten im Feld abgebrochen) fallen hier durch.
+bool recordLooksComplete(const char* p, size_t len) {
+  if (len == 0 || p[len - 1] != ';') return false;
+  uint8_t cols = 0;
+  for (size_t i = 0; i < len; i++) if (p[i] == ';') cols++;
+  if (cols < 20) return false;                      // zu kurz = Fragment
+  // Die Spaltenzahl wird bewusst NICHT mehr mit der letzten Zeile verglichen:
+  // bei Abweichung (andere Regler-Firmware) wurde sonst jede neue Zeile
+  // verworfen und die Werte kamen nie wieder an.
+  return true;
+}
+
 // Letzte vollstaendige Zeile der Datei (ohne Position zu veraendern)
 String lastLineOfFile() {
   File f = SD.open(currentLogFile.c_str(), FILE_READ);
@@ -1248,19 +1239,32 @@ String lastLineOfFile() {
     tailBuf[n++] = (char)ci;
   }
   f.close();
-  // Letzte Zeile = alles nach dem letzten CR/LF. Der Regler trennt mit CR
-  // (teils CRLF), darum beide als Trenner werten.
+  // Der Regler trennt mit CR (teils CRLF), beide gelten als Trenner.
+  // Der Trenner des neuesten Satzes kommt erst mit dem naechsten Satz.
+  if (n == 0) return String("");
+  bool terminated = (tailBuf[n - 1] == '\r' || tailBuf[n - 1] == '\n');
   int end = n;
   while (end > 0 && (tailBuf[end - 1] == '\r' || tailBuf[end - 1] == '\n')) end--;
   if (end <= 0) return String("");
   int begin = end;
   while (begin > 0 && tailBuf[begin - 1] != '\r' && tailBuf[begin - 1] != '\n') begin--;
+  // Nach dem Leeren kann der Regler in eine Luecke schreiben (Null-Bytes):
+  // die ueberspringen, sonst ist die Zeile leer.
+  while (begin < end && tailBuf[begin] == 0) begin++;
   uint16_t len = (uint16_t)(end - begin);
   if (len == 0 || len > 400) return String("");   // Muell, keine echte Zeile
   tailBuf[end] = '\0';   // Platz ist da: Puffer ist TAIL_BUF_SIZE + 1
   String line = String(tailBuf + begin);   // genau EINE Allokation
   line.trim();
   if (line.indexOf(';') < 0) return String("");
+  if (!terminated && !recordLooksComplete(line.c_str(), line.length())) {
+    if (!tailPartialWarned) {
+      tailPartialWarned = true;
+      Serial.println(F("[SD] letzte Zeile unvollstaendig (Regler schreibt noch), warte"));
+    }
+    return String("");
+  }
+  tailPartialWarned = false;
   return line;
 }
 
@@ -1369,11 +1373,11 @@ String fmtDatum(const String& tok) {
   int dd = d.substring(2, 4).toInt();
   if (mm < 1 || mm > 12 || dd < 1 || dd > 31) return tok;
   // Jahr aus NTP, mit Jahreswechsel-Korrektur (Log Dez, ESP schon Jan)
-  time_t now = time(nullptr);
-  struct tm *tn = localtime(&now);
-  int year = (tn && tn->tm_year >= 120) ? tn->tm_year + 1900 : 2026;
-  if (tn && tn->tm_year >= 120) {
-    int curM = tn->tm_mon + 1;
+  struct tm tn;
+  int year = 2026;
+  if (localNow(tn)) {
+    year = tn.tm_year + 1900;
+    int curM = tn.tm_mon + 1;
     if (curM == 1 && mm == 12) year--;
     if (curM == 12 && mm == 1) year++;
   }
@@ -1396,7 +1400,12 @@ bool mqttPublishLine(const String& line, uint32_t pos, bool isLatest) {
   bool ok = true;
   String mtime = measIsoFromLine(clean);
   if (isLatest) {
-    ok = publishFields(clean);
+    // Der Tail-Check (alle 20 s) hat die neueste Zeile oft schon gesendet ->
+    // dann nicht doppelt schicken.
+    if (clean != lastTailLine) {
+      ok = publishFields(clean);
+      if (ok) lastTailLine = clean;
+    }
     if (mtime.length() > 0) {
       lastMeasIso = mtime;
       if (!mqtt.publish(MQTT_TOPIC_MEASTIME, mtime.c_str(), true)) ok = false;
@@ -1442,20 +1451,46 @@ void setupTime() {
   configTime(0, 0, NTP_SERVER);
 }
 
-String monthFilenameFor(time_t t) {
-  struct tm *tm = localtime(&t);
-  if (!tm || tm->tm_year < 120) return String(""); // vor 2020 = noch kein NTP
+// Ortszeit inklusive deutscher Sommerzeit, ohne die TZ-Umstellung des Cores:
+// time() bleibt UTC, fuer Dateiname/Tageswechsel wird der Offset addiert.
+bool localNow(struct tm &out) {
+  time_t now = time(nullptr);
+  if (now < 1600000000) return false;          // noch kein NTP
+  struct tm g;
+  if (!gmtime_r(&now, &g)) return false;
+  int off = deOffsetSec(g.tm_year + 1900, g.tm_mon + 1, g.tm_mday, g.tm_hour);
+  time_t local = now + (time_t)off;
+  return gmtime_r(&local, &out) != NULL;
+}
+
+String monthFilenameForLocal() {
+  struct tm l;
+  if (!localNow(l) || l.tm_year < 120) return String("");
   char buf[16];
-  snprintf(buf, sizeof(buf), "%s%02d%02d%s", SD_PREFIX, (tm->tm_year + 1900) % 100, tm->tm_mon + 1, SD_SUFFIX);
+  snprintf(buf, sizeof(buf), "%s%02d%02d%s", SD_PREFIX, (l.tm_year + 1900) % 100, l.tm_mon + 1, SD_SUFFIX);
   return String(buf);
 }
 
-String activeLogFile() {
-  time_t now = time(nullptr);
-  String m = monthFilenameFor(now);
-  if (m.length() > 0) return m;
-  if (currentLogFile.length() > 0) return currentLogFile;
-  return String(SD_FILENAME_FALLBACK);
+// Die Datei, die der Regler gerade schreibt: die neueste WEJJMM.DAT auf der
+// Karte. Der Regler legt den Namen an, nicht der ESP.
+String newestLogFileOnCard() {
+  String best = "";
+  File root = SD.open("/");
+  if (!root) return best;
+  if (!root.isDirectory()) { root.close(); return best; }
+  while (true) {
+    File e = root.openNextFile();
+    if (!e) break;
+    String n = String(e.name());
+    if (n.startsWith("/")) n = n.substring(1);
+    bool isDir = e.isDirectory();
+    e.close();
+    if (isDir) continue;
+    if (!isLogFile(n)) continue;
+    if (best.length() == 0 || n > best) best = n;
+  }
+  root.close();
+  return best;
 }
 
 bool isLogFile(const String& name) {
@@ -1519,21 +1554,34 @@ void cleanupOldMonthFiles(const String& keep) {
 }
 
 void updateActiveFile() {
-  String neu = activeLogFile();
-  if (neu != currentLogFile) {
-    Serial.print(F("[SD] Monatswechsel: "));
-    Serial.print(currentLogFile);
-    Serial.print(F(" -> "));
-    Serial.println(neu);
-    // Leseposition der ALTEN Datei merken, bevor sie auf 0 gesetzt wird:
-    // der Cleanup entscheidet damit, ob die alte Datei weg darf.
-    rotOldFile = currentLogFile;
-    rotOldPos = loadReadPosition();
-    rotOldKnown = (rotOldFile.length() > 0);
-    currentLogFile = neu;
-    // Neue Datei = von vorn lesen
-    saveReadPosition(0);
-  }
+  // Den Dateinamen NICHT aus der Uhr raten: zwischen 00:00 und 01:00 Ortszeit
+  // ist in UTC noch der Vormonat -> der ESP haette dann WE<alt> erwartet und
+  // eine leere Datei angelegt, waehrend der Regler in WE<neu> schreibt.
+  // Deshalb: die neueste vorhandene WEJJMM.DAT auf der Karte ist die aktive.
+  static uint32_t lastScanMs = 0;
+  bool needScan = (currentLogFile.length() == 0) ||
+                  (millis() - lastScanMs >= 300000UL) ||
+                  !SD.exists(currentLogFile.c_str());
+  if (!needScan) return;
+  lastScanMs = millis();
+  String neu = newestLogFileOnCard();
+  if (neu.length() == 0) neu = monthFilenameForLocal();   // Regler hat noch keine
+  if (neu.length() == 0) return;
+  if (neu == currentLogFile) return;
+  bool ersterName = (currentLogFile.length() == 0);
+  Serial.print(F("[SD] Aktive Datei: "));
+  Serial.print(currentLogFile);
+  Serial.print(F(" -> "));
+  Serial.println(neu);
+  // Leseposition der ALTEN Datei merken, bevor sie auf 0 gesetzt wird:
+  // der Cleanup entscheidet damit, ob die alte Datei weg darf.
+  rotOldFile = currentLogFile;
+  rotOldPos = loadReadPosition();
+  rotOldKnown = !ersterName;
+  currentLogFile = neu;
+  // Neue Datei = von vorn lesen. Beim allerersten Namen (nach dem Boot) bleibt
+  // die gespeicherte Position stehen - sie gehoert schon zu dieser Datei.
+  if (!ersterName) saveReadPosition(0);
 }
 
 bool resetFile() {
@@ -1582,10 +1630,12 @@ void setup() {
     if (tm && tm->tm_year >= 120) break;
     delay(500);
   }
-  currentLogFile = activeLogFile();
-  lastActiveFile = currentLogFile;
-  Serial.print(F("[SD] Aktive Monats-Datei: "));
-  Serial.println(currentLogFile);
+  // Hier noch NICHT auf die Karte schauen (SD ist im Setup nicht gemountet):
+  // den echten Namen liest der erste Loop von der Karte.
+  currentLogFile = "";
+  lastActiveFile = "";
+  Serial.print(F("[SD] Monats-Datei (Ortszeit): "));
+  Serial.println(monthFilenameForLocal());
   linesTotal = loadLinesTotal();
   lastRefreshIso = nowIso();
   Serial.print(F("[CFG] linesTotal: "));
@@ -1690,7 +1740,13 @@ void loop() {
     ESP.restart();
   }
 
-  if (millis() - lastPoll < READ_INTERVAL_MS) {
+  // Hat der Regler gerade auf die Karte geschrieben, nicht den normalen
+  // 10-s-Takt abwarten, sondern lesen, sobald der Bus frei ist. Der
+  // CS_SENSE-Blockout (20 s) schuetzt weiterhin vor Kollisionen; die neue
+  // Zeile ist damit ~20 s nach dem Schreiben in Home Assistant.
+  // Mindestabstand 5 s: auch bei haeufigen Regler-Zugriffen kein Dauerpoll.
+  bool sofort = csSawFall && (millis() - lastPoll >= 5000UL);
+  if (!sofort && (millis() - lastPoll < READ_INTERVAL_MS)) {
     delay(50);
     return;
   }
@@ -1698,14 +1754,15 @@ void loop() {
 
   if (!canTakeBus()) {
     Serial.println(F("[SD] Regler aktiv, uebersprungen"));
+    // In 3 s erneut versuchen statt den ganzen Takt abzuwarten.
+    lastPoll = millis() - (READ_INTERVAL_MS - 3000UL);
     return;
   }
+  csSawFall = false;
 
-  updateActiveFile();
   // Monatswechsel erkannt -> alte Monats-Datei loeschen
   static String lastCleanupFile = "";
   static uint32_t lastCleanupMs = 0;
-  bool monthChanged = (lastCleanupFile != currentLogFile);
 
   takeBus();
 
@@ -1729,6 +1786,10 @@ void loop() {
     Serial.println(F("[SD] Karte bereit"));
   }
 
+  // Ab hier ist die Karte gemountet: echten Dateinamen des Reglers holen.
+  updateActiveFile();
+  bool monthChanged = (lastCleanupFile != currentLogFile);
+
   // Alte Monate loeschen: bei Monatswechsel sofort, sonst max 1x pro Stunde
   if (monthChanged || (millis() - lastCleanupMs > 3600000UL)) {
     cleanupOldMonthFiles(currentLogFile);
@@ -1737,11 +1798,11 @@ void loop() {
   }
 
   if (!SD.exists(currentLogFile.c_str())) {
-    Serial.print(F("[SD] Datei fehlt, lege an: "));
+    // NICHT selbst anlegen: die Datei gehoert dem Regler. Ein vom ESP
+    // erzeugtes leeres WEJJMM.DAT hat schon einmal die echte Datei verdeckt
+    // (Monatswechsel in UTC). Wir warten, bis der Regler schreibt.
+    Serial.print(F("[SD] Datei noch nicht da: "));
     Serial.println(currentLogFile);
-    File nf = SD.open(currentLogFile.c_str(), FILE_WRITE);
-    if (nf) nf.close();
-    saveReadPosition(0);
     releaseBus();
     return;
   }
@@ -1758,6 +1819,9 @@ void loop() {
 
   lastSdOkMs = millis();
   uint32_t fileSize = f.size();
+  static uint32_t prevFileSize = 0xFFFFFFFFUL;
+  fileSizeStable = (prevFileSize == fileSize);
+  prevFileSize = fileSize;
   uint32_t lastPos = loadReadPosition();
   // Fortschritts-Waechter: Die Datei laesst sich oeffnen, aber die
   // Leseposition kommt nicht voran (der alte SD_STALL greift hier NICHT,
@@ -1814,6 +1878,9 @@ void loop() {
 
   if (fileSize == lastPos) {
     f.close();
+    // Auch ohne neue Zeile pruefen: sonst wird nach einem Neustart nach
+    // Mitternacht nie geleert, solange der Regler nichts Neues schreibt.
+    rotateIfPublished(fileSize, lastPos, fileSizeStable);
     releaseBus();
     Serial.println(F("[SD] nichts Neues"));
     return;
@@ -1839,10 +1906,15 @@ void loop() {
   // wird die Zeile verbraucht; bei getrennter Verbindung wird nie uebersprungen.
   static uint32_t failEol = 0;
   static uint8_t failCount = 0;
-  while (f.available() && sent < MAX_LINES_PER_LOOP) {
+  uint32_t bytesRead = 0;
+  while (f.available() && sent < MAX_LINES_PER_LOOP && bytesRead < 4096UL) {
     int ci = f.read();
     if (ci < 0) break;
+    bytesRead++;
     char c = (char)ci;
+    // Null-Bytes = Luecke (Regler schreibt nach dem Leeren an alter Stelle
+    // weiter): ueberspringen, sonst wird die naechste echte Zeile Muell.
+    if (c == 0) continue;
     if (c == '\r' || c == '\n') {
       uint32_t eol = f.position();
       // Position nur ueber BESTAETIGTE Zeilen stellen: schlug das Senden
@@ -1903,6 +1975,40 @@ void loop() {
     yield();
   }
 
+  // Der neueste Satz endet ohne CR. Ist er vollstaendig, wird die Position
+  // trotzdem bis ans Dateiende gesetzt - sonst bliebe sie immer einen Satz
+  // zurueck und der Tageswechsel koennte nie aufraeumen. Gesendet wird der
+  // Satz bereits vom Tail-Check (refreshFromTail).
+  if (lineOk && lineLen > 0 && !f.available()) {
+    lineBuf[lineLen] = '\0';   // Platz ist da: Puffer ist LINE_BUF_SIZE + 1
+    if (recordLooksComplete(lineBuf, lineLen)) {
+      // Diese Zeile hat noch kein CR (der Regler setzt es erst mit dem
+      // naechsten Satz), ist aber vollstaendig -> Werte jetzt senden und
+      // nicht erst beim naechsten Tail-Check. Sonst stand die Leseposition
+      // schon am Dateiende, waehrend HA noch den alten Wert zeigte.
+      String letzte = String(lineBuf);
+      letzte.trim();
+      if (letzte.length() > 0 && letzte != lastTailLine) {
+        // lastTailLine nur bei Erfolg setzen: sonst prueft der Tail-Check die
+        // Zeile in 20 s erneut und die Werte gehen nicht verloren.
+        if (publishFields(letzte)) {
+          lastTailLine = letzte;
+          String mt = measIsoFromLine(letzte);
+          if (mt.length() > 0) {
+            lastMeasIso = mt;
+            mqtt.publish(MQTT_TOPIC_MEASTIME, mt.c_str(), true);
+          }
+          String iso = nowIso();
+          if (iso.length() > 0) {
+            lastRefreshIso = iso;
+            mqtt.publish(MQTT_TOPIC_LASTREFRESH, iso.c_str(), true);
+          }
+        }
+      }
+      lastPos = fileSize;
+      saveReadPosition(lastPos);
+    }
+  }
   if (f.available()) {
     Serial.println(F("[SD] noch mehr neue Zeilen, Rest naechsten Loop"));
   }
@@ -1910,7 +2016,7 @@ void loop() {
   publishTelemetryThrottled(fileSize, lastPos);
 
   f.close();
-  rotateIfPublished(fileSize, lastPos);
+  rotateIfPublished(fileSize, lastPos, fileSizeStable);
   releaseBus();
   mqtt.loop();
 }
