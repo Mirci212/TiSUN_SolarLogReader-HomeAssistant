@@ -68,6 +68,8 @@ TiSUN MULTIPLEX ──SD-Bus──► FYSETC SD-Reader (ESP8285) ──WLAN─�
 | | |
 |---|---|
 | 📄 **Liest nur Neues** | Merkt sich die Leseposition im EEPROM — nach einem Neustart wird nichts doppelt gesendet. |
+| 🔄 **Merkt einen Kartenwechsel** | Wird die Karte formatiert oder getauscht, mountet der ESP sie neu (die SD-Library hält Volume-Infos im RAM – ohne erneutes Mounten bleibt der Zugriff inkonsistent) und liest ab 0. |
+| 🩺 **Heilt sich selbst** | Bleibt der Kartenzugriff auf dem geteilten Bus hängen, mountet der ESP die Karte nach Sekunden bis wenigen Minuten neu – statt bis zu 30 min stumm zu bleiben und dann neu zu starten. |
 | ⏱️ **Im 10-Minuten-Takt** | Der Regler schreibt alle 10 min eine Zeile; der ESP prüft alle 5 s die Datei und sendet sofort. |
 | 🏠 **Home Assistant Discovery** | Sensoren entstehen automatisch. **Keine YAML.** |
 | 🚫 **Filtert Unsinn** | `199` („Außer Betrieb") und `-40` (Fühler fehlt) werden nicht gesendet — die Entity bleibt grau, statt einen falschen Wert ins Diagramm zu schreiben. |
@@ -315,17 +317,29 @@ raus außer dem Keepalive des Brokers. Die WLAN-Verbindung selbst bleibt bestehe
 wartet dann 20 Sekunden und versucht es später erneut. Zwischen den Zugriffen
 gibt er MISO/MOSI/SCK wieder frei — der Regler merkt nichts vom Mitleser.
 
-**Aufgeräumt wird auch.**
-Es bleibt immer nur die Datei des **aktuellen Monats**. Beim Monatswechsel wird
-die Datei des Vormonats gelöscht (im Dezember also `WE2611.DAT`) — die Zeilen
-der laufenden Datei bleiben komplett erhalten, damit du später noch nachschauen
-kannst. 4320 Zeilen pro Monat sind etwa **1 MB**; die 2-GB-Karte reicht damit
-rechnerisch für Jahrhunderte.
+**Tagesleeren statt Aufräumen.**
+Die aktuelle Datei wird **einmal pro Tag geleert** (zusätzlich, sobald sie
+32 KiB überschreitet), damit sie klein bleibt: wird eine Monatsdatei zu groß,
+legt der Regler eine zweite Datei mit demselben Namen an. Gekürzt wird nur in
+einem ruhigen Moment — erst wenn alle Zeilen gesendet sind, die Dateigröße
+stabil ist und seit 30 s kein `CS_SENSE`-Zugriff des Reglers kam (und nie in
+den ersten 10 Minuten nach Mitternacht).
+
+Ob das Kürzen auf deinem Regler wirklich Platz freigibt, misst der ESP selbst
+und meldet es ~11 Minuten später:
+`{"cleared_done":true,"before":…,"after":…,"shrunk":true}`. Bleibt die Datei
+gleich groß (der Regler schreibt an seiner alten Position weiter), kommt
+`{"clear":"ineffective"}` — dann entfällt der 32-KiB-Trigger, es bleibt beim
+1× pro Tag.
+
+Alte Monatsdateien werden **nicht** mehr gelöscht; bei etwa 1 MB pro Monat
+sammelt die 2-GB-Karte Jahrhunderte.
 
 > [!NOTE]
-> Als reiner Notausgang: Erreicht eine einzelne Datei doch einmal **1,5 GB**
-> (`MAX_FILE_SIZE_BYTES` in `secrets.h`), wird sie geleert. Bei 1 MB pro Monat
-> passiert das nie — die Sicherung ist nur da, damit die Karte nicht vollläuft.
+> Erreicht eine einzelne Datei doch einmal **1,5 GB**
+> (`MAX_FILE_SIZE_BYTES` in `secrets.h`), wird nur noch gewarnt
+> (`{"warn":"file_too_big"}`), nicht geschrieben. Bei 1 MB pro Monat passiert
+> das nie.
 
 **Kein Cloud-Dienst.**
 Alles läuft im lokalen Netz: ESP → MQTT-Broker → Home Assistant.
@@ -469,8 +483,10 @@ Home Assistant.
 - **Spalte 27/28:** Spalte 27 ist die GDS1-Temperatur (`°C`), Spalte 28 der
   Durchfluss (`L/min`, eine Nachkommastelle). Die Zuordnung wurde gegen die
   Anzeige des Reglers geprüft; bei anderer Firmware per `set_config` anpassen.
-- **Schreibzugriffe:** Nur der 1,5-GB-Reset und das Anlegen einer fehlenden
-  Monatsdatei schreiben auf die Karte des Reglers.
+- **Schreibzugriffe:** Nur das Tagesleeren schreibt auf die Karte des Reglers
+  (per `O_TRUNC`, höchstens 1× pro Tag und nur bei stillem Bus). Anlegen,
+  Löschen alter Monate und der 1,5-GB-Reset entfallen — sie haben doppelte
+  Verzeichniseinträge und Kollisionen mit dem Regler verursacht.
 - **Andere Firmware:** Nicht jeder MULTIPLEX schreibt dieselben Spalten. Das
   Mapping ist an einem Gerät mit `WE2611.DAT` verifiziert — bei Abweichungen per
   `set_config` korrigieren.

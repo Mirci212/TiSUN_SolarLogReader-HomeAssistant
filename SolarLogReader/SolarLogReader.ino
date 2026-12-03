@@ -27,17 +27,17 @@
 #include "secrets.h"
 #include "fields.h"
 
-#define FW_VERSION "2026-11-21-r5"
+#define FW_VERSION "2026-12-03-r13"
+
+// Availability-Topic: Der Broker veroeffentlicht hier per Last Will "offline",
+// sobald die Verbindung abreisst (Sketch haengt, Strom weg, WLAN weg). Nur
+// damit zeigt Home Assistant die Sensoren als "nicht verfuegbar" an. Vorher
+// standen die letzten Werte einfach still weiter da (24.11. 12:20 bis 25.11.
+// 17:00 unbemerkt, obwohl das Geraet die ganze Zeit neu startete).
+#define MQTT_TOPIC_AVAIL "home/solarlog/availability"
 
 // Aktuelle Monats-Datei, z.B. WE2611.DAT. Wird per NTP bestimmt.
 String currentLogFile;
-String lastActiveFile;
-// Merker vom letzten Monatswechsel: welche Datei war aktiv und bis zu welcher
-// Position war sie schon publiziert? Ohne das loescht cleanupOldMonthFiles()
-// eine alte Monatsdatei, in der noch ungesendete Zeilen stehen.
-String rotOldFile = "";
-uint32_t rotOldPos = 0;
-bool rotOldKnown = false;
 // Feste Puffer statt wachsender Strings: ESP8266-String allokiert bei jedem
 // += exakt neu. Zeichenweises Sammeln (Leseschleife, tail) hat tausende
 // Reallocs pro Minute erzeugt und den Heap so zerlegt, dass nach ~1 Tag kein
@@ -77,9 +77,8 @@ time_t recordTimeFromLine(const String& line);
 void setupTime();
 bool localNow(struct tm &out);
 String monthFilenameForLocal();
-String newestLogFileOnCard();
-bool isLogFile(const String& name);
-void cleanupOldMonthFiles(const String& keep);
+String newestLogFileOnCard(uint32_t &bestSize, uint16_t &sameMonth, bool &scanOk);
+String logKey(const String& name);
 void updateActiveFile();
 bool publishFields(const String& clean);
 void refreshFromTail();
@@ -108,11 +107,32 @@ String lastLineOfFile();
 // linesTotal muss deshalb in den freien Bereich 5..31, sonst ueberschreibt
 // es die Feld-Config (Namen/Units kaputt).
 #define EEPROM_LINES_ADDR 8
+// Tag des letzten Tagesleerens (YYYYMMDD). Muss einen Neustart ueberleben,
+// sonst leert ein Neustart-Loop die Datei einmal pro Boot statt pro Tag.
+#define EEPROM_COMPACT_ADDR 2002
+// Hat das Kuerzen nachweislich nichts gebracht? Dann bleibt der Groessen-Trigger
+// aus - auch nach einem Neustart, sonst schreibt ein Neustart-Loop die Datei
+// einmal pro Boot.
+#define EEPROM_CLEAR_INEFF_ADDR 2006
+// Name der aktiven Monatsdatei (z.B. "WE2612.DAT"). Die Leseposition in
+// EEPROM_ADDR_POS gehoert zu GENAU dieser Datei. Wird die Karte formatiert und
+// der Regler legt sie neu an, ist die alte Position wertlos - ohne den Namen
+// wuerde der ESP in der neuen Datei weiterlesen (oder bei kleinerer Datei gar
+// nichts tun). 2010..2021 ist frei (Feld-Config endet 1428, 2000/2001 Haenger,
+// 2002..2005 Tag, 2006 Kuerzen-wirkt).
+#define EEPROM_ACTIVE_NAME_ADDR 2010
+#define EEPROM_ACTIVE_NAME_LEN 12
+// Dateigroesse beim letzten Lauf. Ist die Datei jetzt KLEINER, wurde sie neu
+// angelegt (gleicher Name nach dem Formatieren!) -> die Leseposition ist
+// wertlos und wird verworfen, statt Zeilen still zu ueberspringen.
+#define EEPROM_LAST_SIZE_ADDR 2022
 // Tagesdatei: Es wird nur der heutige Tag behalten. Sobald alle Zeilen
 // gelesen sind und die erste Zeile der Datei von gestern ist, wird die Datei
 // EINMAL geleert (O_TRUNC, kein Neu-Schreiben/Kopieren). Datum steht in
 // Spalte 0 = MMDD, Spalte 1 = HHMM.
-// Der 1,5-GB-Notausgang (MAX_FILE_SIZE_BYTES) bleibt zusaetzlich bestehen.
+// Geleert wird nur in einem ruhigen Moment (seit 30 s keine CS_SENSE-Flanke):
+// 1x pro Tag, zusaetzlich bei >32 KiB (hoechstens 1x pro Stunde). Bei 1,5 GB
+// wird nur gewarnt, nicht geschrieben.
 
 // Wie oft die letzte Zeile der Datei geprueft wird (unabhaengig von lastPos).
 // 20 s statt 10 s: halbiert die SD-Zugriffe. Werte kommen trotzdem promptly an,
@@ -134,6 +154,22 @@ String lastLineOfFile();
 // Zeilen nach, weil die Leseposition in der EEPROM steht.
 #ifndef SD_STALL_MS
 #define SD_STALL_MS 1800000UL    // 30 min
+#endif
+
+// Selbstheilung Stufe 2: Der SD-Teil kann auf dem geteilten Bus haengen
+// bleiben, waehrend MQTT weiterlaeuft (Kartenzustand nach einem
+// Schreibzugriff des Reglers). Ohne diese Bremse merkt das erst der
+// 30-min-Wachhund - genau die 20-30-min-Luecken vom 03.12.
+// 90 s ohne erfolgreichen Dateizugriff -> Karte sofort neu mounten.
+#ifndef SD_RECOVER_MS
+#define SD_RECOVER_MS 90000UL
+#endif
+
+// Und wenn die Karte zwar antwortet, aber keine neue Zeile mehr liefert,
+// ist der Groessen-/FAT-Stand veraltet. Der Regler schreibt nachweislich
+// alle 10 min -> nach 13 min ohne neue Zeile neu mounten (statt 30 min).
+#ifndef SD_NO_DATA_REMOUNT_MS
+#define SD_NO_DATA_REMOUNT_MS 780000UL
 #endif
 
 // Heartbeat + Heap-Selbstheilung (gegen den taeglichen Stillstand, siehe unten)
@@ -201,6 +237,43 @@ uint32_t nextCompactMs = 0;  // Retry nach fehlgeschlagener Kompaktierung
 // werden - sonst kann der Regler mitten in seinen Satz schreiben.
 bool fileSizeStable = false;
 
+// ---------- Tagesleeren (nur im ruhigen Moment) ----------
+// Der Regler schreibt alle 10 Minuten eine Zeile. Gekuerzt wird deshalb nur
+// dann, wenn sicher niemand schreibt: seit mindestens SD_QUIET_MS keine
+// CS_SENSE-Flanke (also kein Zugriff des Reglers) und CS_SENSE gerade HIGH.
+// Die vollstaendigen Regeln stehen bei rotateIfPublished().
+#define SD_QUIET_MS 30000UL
+#define CLEAR_AT_BYTES 32768UL      // ab dieser Groesse zusaetzlich leeren
+#define CLEAR_MIN_GAP_MS 3600000UL  // ... hoechstens 1x pro Stunde
+volatile uint32_t lastCsActivityMs = 0;  // letzter Kartenzugriff des Reglers
+uint16_t activeDupCount = 0;             // >0: mehrere Dateien desselben Monats
+uint8_t noFileStreak = 0;                // aufeinanderfolgende Scans ohne Logdatei
+uint8_t sdFailStreak = 0;                // aufeinanderfolgende fehlgeschlagene SD-Zugriffe
+uint32_t lastNewLineMs = 0;              // wann zuletzt eine NEUE Zeile gelesen wurde
+uint32_t nextRemountMs = 0;              // Backoff: fruehester naechster Re-Mount
+uint32_t remountDelayMs = 0;             // aktueller Backoff (5 s .. 5 min)
+bool clearIneffective = false;           // Kuerzen half nicht -> Groessen-Trigger aus
+uint32_t lastCompactMs = 0;
+uint32_t clearVerifyBefore = 0;          // Groesse vor dem Leeren (0 = nichts offen)
+uint32_t clearVerifyAt = 0;
+
+// ---------- Haenger-Bremse ----------
+// Ein blockierender SD-/SPI-Aufruf laesst sich von hier aus nicht abbrechen:
+// der 10-min-Watchdog kann nur neu starten, und der naechste Boot laeuft in
+// dieselbe Stelle. Genau so entstand die Schleife vom 24.11. (28 h lang alle
+// 11 min ein Neustart, kein einziger Messwert). Deshalb zaehlt der ESP seine
+// Tode mit: nach 3 Haengern in Folge pausiert er den SD-Teil und bleibt
+// stattdessen per MQTT erreichbar. EEPROM-Adressen 2000/2001 liegen hinter
+// der Feld-Config (die endet bei 1428).
+#define EEPROM_HANG_FLAG 2000
+#define EEPROM_HANG_COUNT 2001
+#define EEPROM_HANG_MAGIC 0x5B
+#define SD_PAUSE_STEP_MS 900000UL   // 15 min pro Stufe, max 60 min
+uint8_t hangStreak = 0;      // aufeinanderfolgende Haenger (aus dem EEPROM)
+uint32_t sdPauseMs = 0;      // >0 = SD bleibt so lange aus
+uint32_t sdPauseStart = 0;
+uint32_t lastSdPauseMsg = 0;
+
 // ---------- Globale Objekte ----------
 WiFiClient espClient;
 PubSubClient mqtt(espClient);
@@ -221,7 +294,11 @@ void ICACHE_RAM_ATTR hangWatchdogCb() {
 }
 
 void ICACHE_RAM_ATTR onCsSenseFall() {
-  if (!busOwned) { spiBlockoutUntil = millis() + 20000UL; csSawFall = true; }
+  if (!busOwned) {
+    spiBlockoutUntil = millis() + 20000UL;
+    csSawFall = true;
+    lastCsActivityMs = millis();   // Regler war gerade auf der Karte
+  }
 }
 
 // ---------- WLAN ----------
@@ -693,13 +770,17 @@ bool connectMqtt() {
   Serial.print(F(":"));
   Serial.println(MQTT_PORT);
   bool ok;
+  // Last Will: reisst die Verbindung ab, ohne dass wir uns abmelden, schickt
+  // der Broker "offline" (retained). Home Assistant graut dann alle Sensoren
+  // aus, statt 28 Stunden lang alte Messwerte anzuzeigen.
   if (strlen(MQTT_USER) == 0) {
-    ok = mqtt.connect(MQTT_CLIENT_ID);
+    ok = mqtt.connect(MQTT_CLIENT_ID, NULL, NULL, MQTT_TOPIC_AVAIL, 0, true, "offline");
   } else {
-    ok = mqtt.connect(MQTT_CLIENT_ID, MQTT_USER, MQTT_PASS);
+    ok = mqtt.connect(MQTT_CLIENT_ID, MQTT_USER, MQTT_PASS, MQTT_TOPIC_AVAIL, 0, true, "offline");
   }
   if (ok) {
     Serial.println(F("[MQTT] verbunden"));
+    mqtt.publish(MQTT_TOPIC_AVAIL, "online", true);
     mqtt.subscribe(MQTT_TOPIC_SETCONFIG);
     publishIp();
     {
@@ -822,6 +903,7 @@ bool publishDiscoverySingle(uint8_t rtIdx) {
   if (ic && ic[0]) {
     payload += String("\"icon\":\"") + ic + "\",";
   }
+  payload += String("\"availability_topic\":\"") + MQTT_TOPIC_AVAIL + "\",";
   payload += String("\"value_template\":\"{{ value }}\"}");
   bool ok = mqtt.publish(discTopic.c_str(), payload.c_str(), true);
   Serial.print(F("[DISC] "));
@@ -991,70 +1073,149 @@ void saveLinesTotal(uint32_t v) {
   EEPROM.commit();
 }
 
-// Einmal pro Tag: Die Datei leeren, damit nur der heutige Tag drauf bleibt.
-// Bewusst KEIN Neu-Schreiben ueber eine Temp-Datei: FILE_WRITE haengt in
-// dieser SD-Bibliothek immer am Dateiende an (O_READ|O_WRITE|O_CREAT, kein
-// O_TRUNC) - ein "Zurueckkopieren" laesst die alten Daten stehen und
-// verdoppelt die Datei bei jedem Lauf. Darum hier O_TRUNC: der
-// Verzeichnis-Eintrag bleibt, nur der Inhalt wird frei.
-bool clearLogFileForNewDay() {
-  Serial.print(F("[SD] Tageswechsel, leere Datei: "));
-  Serial.println(currentLogFile);
-  File f = SD.open(currentLogFile.c_str(), O_READ | O_WRITE | O_TRUNC);
-  if (f) {
-    f.close();
-  } else {
-    // Fallback: manche Karten verweigern O_TRUNC -> neu anlegen
-    if (SD.exists(currentLogFile.c_str()) && !SD.remove(currentLogFile.c_str())) {
-      Serial.println(F("[SD] Datei liess sich nicht leeren"));
-      return false;
-    }
-    f = SD.open(currentLogFile.c_str(), FILE_WRITE);
-    if (!f) {
-      Serial.println(F("[SD] Datei liess sich nicht neu anlegen"));
-      return false;
-    }
-    f.close();
+uint32_t loadCompactDay() {
+  uint32_t v = 0;
+  for (uint8_t i = 0; i < 4; i++) v |= ((uint32_t)EEPROM.read(EEPROM_COMPACT_ADDR + i)) << (i * 8);
+  if (v == 0xFFFFFFFFUL) return 0;     // nie geschrieben
+  return v;
+}
+
+void saveCompactDay(uint32_t v) {
+  for (uint8_t i = 0; i < 4; i++) EEPROM.write(EEPROM_COMPACT_ADDR + i, (v >> (i * 8)) & 0xFF);
+  EEPROM.commit();
+}
+
+// Name der aktiven Monatsdatei (gehoert zur Leseposition).
+String loadActiveFileName() {
+  char b[EEPROM_ACTIVE_NAME_LEN + 1];
+  for (uint8_t i = 0; i < EEPROM_ACTIVE_NAME_LEN; i++) b[i] = (char)EEPROM.read(EEPROM_ACTIVE_NAME_ADDR + i);
+  b[EEPROM_ACTIVE_NAME_LEN] = 0;
+  String s = String(b);
+  s.trim();
+  for (unsigned int i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (!(isAlphaNumeric((uint8_t)c) || c == '.' || c == '_' || c == '~')) return String("");
   }
+  return s;
+}
+
+void saveActiveFileName(const String& n) {
+  for (uint8_t i = 0; i < EEPROM_ACTIVE_NAME_LEN; i++) {
+    EEPROM.write(EEPROM_ACTIVE_NAME_ADDR + i, i < n.length() ? (uint8_t)n[i] : 0);
+  }
+  EEPROM.commit();
+}
+
+uint32_t loadLastKnownSize() {
+  uint32_t v = 0;
+  for (uint8_t i = 0; i < 4; i++) v |= ((uint32_t)EEPROM.read(EEPROM_LAST_SIZE_ADDR + i)) << (i * 8);
+  if (v == 0xFFFFFFFFUL) return 0;   // nie geschrieben
+  return v;
+}
+
+void saveLastKnownSize(uint32_t v) {
+  for (uint8_t i = 0; i < 4; i++) EEPROM.write(EEPROM_LAST_SIZE_ADDR + i, (v >> (i * 8)) & 0xFF);
+  EEPROM.commit();
+}
+
+// ---------- Tagesleeren (die Loesung gegen die "2 Dateien") ----------
+// Wird eine Monatsdatei zu gross, legt der Regler irgendwann eine ZWEITE Datei
+// mit demselben Namen an - genau das war der Grund fuer das taegliche Leeren.
+// Es gibt es deshalb weiterhin, aber nicht mehr "irgendwann nach Mitternacht",
+// sondern nur in einem nachweislich ruhigen Moment:
+//   - alle Zeilen sind gesendet (lastPos == fileSize) und die Groesse ist seit
+//     dem letzten Poll unveraendert (der Regler schreibt also gerade nicht),
+//   - seit >= 30 s keine CS_SENSE-Flanke und CS_SENSE gerade HIGH,
+//   - nicht in den ersten 10 Minuten nach Mitternacht (da schreibt er sicher),
+//   - keine doppelten Monatsdateien (dann waere der Name mehrdeutig).
+// Gekuerzt wird ausschliesslich per O_TRUNC: der Verzeichniseintrag bleibt
+// bestehen. Das fruehere remove() + Neuanlegen erzeugte einen zweiten Eintrag
+// und wird nie mehr benutzt.
+bool clearLogFileForNewDay(uint32_t beforeSize) {
+  // Letzte Kontrolle unmittelbar vor dem Schreibzugriff: zwischen dieser
+  // Pruefung und dem O_TRUNC liegen nur Millisekunden. Ist der Regler gerade
+  // am Bus, wird das Leeren verschoben statt hineinzuschreiben.
+  if ((uint32_t)(millis() - lastCsActivityMs) < SD_QUIET_MS ||
+      digitalRead(CS_SENSE_PIN) == LOW) {
+    Serial.println(F("[SD] Regler am Bus, Leeren verschoben"));
+    return false;
+  }
+  Serial.print(F("[SD] Leere Datei: "));
+  Serial.print(currentLogFile);
+  Serial.print(F(" ("));
+  Serial.print(beforeSize);
+  Serial.println(F(" Byte)"));
+  File f = SD.open(currentLogFile.c_str(), O_READ | O_WRITE | O_TRUNC);
+  if (!f) {
+    Serial.println(F("[SD] Leeren per O_TRUNC nicht moeglich, Datei bleibt"));
+    return false;
+  }
+  f.close();
   saveReadPosition(0);
+  clearVerifyBefore = beforeSize;   // nach ~11 min nachmessen, ob es half
+  clearVerifyAt = millis();
+  lastProgressPos = 0;
+  lastPosProgressMs = millis();   // Fortschritts-Waechter neu starten
+  // Die Datei ist jetzt absichtlich leer: der 0-Byte-Schnellpfad soll nicht
+  // 2 min spaeter einen Remount ausloesen, nur weil noch keine neue Zeile da ist.
+  lastNewLineMs = millis();
   lastTailLine = "";
   tailPublishPending = true;
-  mqtt.publish(MQTT_TOPIC_STATUS, "{\"cleared\":\"day\"}", false);
+  String st = String("{\"cleared\":\"day\",\"file\":\"") + currentLogFile +
+              "\",\"size\":" + String(beforeSize) + "}";
+  mqtt.publish(MQTT_TOPIC_STATUS, st.c_str(), false);
   Serial.println(F("[SD] Datei ist leer, Position=0"));
   return true;
 }
 
-// Einmal pro Tag: Datei leeren, sobald alles gelesen ist.
-// Nur bei lastPos >= fileSize: sonst wuerden noch nicht gesendete Zeilen
-// verschwinden. Genau das hat die Karte zerlegt.
 void rotateIfPublished(uint32_t fileSize, uint32_t lastPos, bool sizeStable) {
-  // Nur leeren, wenn die Datei seit dem letzten Poll nicht gewachsen ist:
-  // sonst kann der Regler genau in seinen Satz schreiben.
-  if (!sizeStable) return;
-  if (lastPos < fileSize) return;            // Rueckstand: erst lesen
+  if (!sizeStable) return;            // Datei waechst -> Regler schreibt gerade
+  if (lastPos < fileSize) return;     // noch nicht alles gesendet
+  if (activeDupCount > 0) return;     // Name mehrdeutig -> nicht anfassen
+  if (nextCompactMs != 0 && (int32_t)(millis() - nextCompactMs) < 0) return;
   struct tm lt;
-  if (!localNow(lt)) return;                 // kein NTP -> kein Tageswechsel
+  if (!localNow(lt)) return;          // ohne NTP kein Tageswechsel
   uint32_t today = (uint32_t)(lt.tm_year + 1900) * 10000UL +
                    (uint32_t)(lt.tm_mon + 1) * 100UL +
                    (uint32_t)lt.tm_mday;
-  if (lastCompactDay == today) return;
-  if (nextCompactMs != 0 && (int32_t)(millis() - nextCompactMs) < 0) return;
-
-  String first = firstLineOfFile();
-  if (first.length() == 0) return;           // Datei leer -> nichts zu tun
-  int mmdd = atoi(first.c_str());
-  // Unsinn (leer/0/Text) nie als "nicht heute" deuten - sonst wird die Datei
-  // bei einem Lesefehler geleert.
-  if (mmdd < 101 || mmdd > 1231) return;
-  if ((mmdd / 100) == lt.tm_mon + 1 && (mmdd % 100) == lt.tm_mday) {
-    lastCompactDay = today;                  // erste Zeile ist schon heute
+  bool zuGross = (fileSize >= CLEAR_AT_BYTES);
+  bool neuerTag = (lastCompactDay != today);
+  // Groessen-Trigger: greift auch am selben Tag erneut, solange das Kuerzen
+  // nachweislich wirkt - aber hoechstens 1x pro Stunde. Sonst gilt: 1x pro Tag.
+  // Wichtig: erst wenn dieses Boot mindestens CLEAR_MIN_GAP_MS laeuft. Sonst
+  // kuerzt ein Neustart-Loop die Datei einmal pro Boot - genau die Schreibklasse,
+  // die die doppelten Eintraege erzeugt hat.
+  bool groesseFaellig = zuGross && !clearIneffective &&
+                        millis() > CLEAR_MIN_GAP_MS &&
+                        (lastCompactMs == 0 ||
+                         (millis() - lastCompactMs) >= CLEAR_MIN_GAP_MS);
+  if (!neuerTag && !groesseFaellig) return;
+  // Nicht in den Mitternachts-Schreibvorgang des Reglers hinein.
+  if (lt.tm_hour == 0 && lt.tm_min < 10) return;
+  // Nur kuerzen, wenn der Regler nachweislich nicht am Bus ist.
+  if ((uint32_t)(millis() - lastCsActivityMs) < SD_QUIET_MS ||
+      digitalRead(CS_SENSE_PIN) == LOW) {
+    nextCompactMs = millis() + 30000UL;   // spaeter erneut versuchen
     return;
   }
-  if (clearLogFileForNewDay()) {
+
+  String first = firstLineOfFile();
+  if (first.length() == 0) return;          // Datei leer -> nichts zu tun
+  int mmdd = atoi(first.c_str());
+  if (mmdd < 101 || mmdd > 1231) return;    // Unsinn nie als "alt" deuten
+  bool schonHeute = ((mmdd / 100) == lt.tm_mon + 1 && (mmdd % 100) == lt.tm_mday);
+  if (schonHeute && !zuGross) {             // Datei enthaelt nur den heutigen Tag
     lastCompactDay = today;
+    saveCompactDay(today);
+    return;
+  }
+  if (clearLogFileForNewDay(fileSize)) {
+    lastCompactDay = today;
+    saveCompactDay(today);
+    lastCompactMs = millis();
     nextCompactMs = 0;
   } else {
-    nextCompactMs = millis() + 600000UL;     // in 10 min erneut, kein Dauerlauf
+    nextCompactMs = millis() + 600000UL;    // in 10 min erneut, kein Dauerlauf
   }
 }
 
@@ -1066,6 +1227,7 @@ void teleDisc(const char* key, const char* name, const char* stateTopic, const c
   p += String("\"device\":{\"identifiers\":[\"fysetc-solarlog\"],\"name\":\"Solarlog\",\"manufacturer\":\"TiSun\"}");
   if (unit && strlen(unit) > 0) p += String(",\"unit_of_measurement\":\"") + unit + "\"";
   if (devClass && strlen(devClass) > 0) p += String(",\"device_class\":\"") + devClass + "\"";
+  p += String(",\"availability_topic\":\"") + MQTT_TOPIC_AVAIL + "\"";
   p += String(",\"value_template\":\"{{ value }}\"}");
   mqtt.publish(disc.c_str(), p.c_str(), true);
 }
@@ -1151,6 +1313,7 @@ void publishDiscovery() {
     payload += String("\"unique_id\":\"solarlog_ip\",");
     payload += String("\"icon\":\"mdi:ip-network\",");
     payload += String("\"device\":{\"identifiers\":[\"fysetc-solarlog\"],\"name\":\"Solarlog\",\"manufacturer\":\"TiSun\"}");
+    payload += String(",\"availability_topic\":\"") + MQTT_TOPIC_AVAIL + "\"";
     payload += String(",\"value_template\":\"{{ value }}\"}");
     mqtt.publish(discTopic.c_str(), payload.c_str(), true);
   }
@@ -1279,6 +1442,7 @@ void refreshFromTail() {
   bool neu = (line != lastTailLine);
   if (neu) {
     lastTailLine = line;
+    lastNewLineMs = millis();
     Serial.print(F("[SD] neue letzte Zeile: "));
     Serial.println(line);
   }
@@ -1439,6 +1603,9 @@ bool mqttPublishLine(const String& line, uint32_t pos, bool isLatest) {
     Serial.print(F(" connected="));
     Serial.println(mqtt.connected() ? 1 : 0);
   }
+  // Daten fliessen -> der 30-min-Wachhund (lastNewLineMs) darf nicht feuern,
+  // auch wenn der Tail-Check gerade eine halbe Zeile sieht.
+  if (ok) lastNewLineMs = millis();
   return ok;
 }
 
@@ -1473,84 +1640,131 @@ String monthFilenameForLocal() {
 
 // Die Datei, die der Regler gerade schreibt: die neueste WEJJMM.DAT auf der
 // Karte. Der Regler legt den Namen an, nicht der ESP.
-String newestLogFileOnCard() {
+String newestLogFileOnCard(uint32_t &bestSize, uint16_t &sameMonth, bool &scanOk) {
   String best = "";
+  String bestKey = "";
+  bestSize = 0;
+  sameMonth = 0;
+  scanOk = false;   // false = Verzeichnis gar nicht lesbar (nicht: "keine Datei")
   File root = SD.open("/");
   if (!root) return best;
   if (!root.isDirectory()) { root.close(); return best; }
-  while (true) {
+  scanOk = true;
+  uint32_t scanStartMs = millis();
+  // Notbremse: liefert das Dateisystem einen Eintrag endlos wieder (kaputte
+  // FAT-Kette, typisch nach Stromausfall beim Schreiben), laeuft ein
+  // while(true) fuer immer. Der 10-min-Hang-Watchdog startet dann nur neu und
+  // rennt beim naechsten Boot wieder hinein -> Endlosschleife aus Neustarts.
+  uint16_t entries = 0;
+  while (entries++ < 200) {
+    // Zeitbudget: ein kranker FAT-Baum darf die Schleife nicht 10 Minuten
+    // blockieren (dann reisst MQTT ab und der Watchdog startet neu).
+    if ((millis() - scanStartMs) > 3000UL) {
+      Serial.println(F("[SD] Verzeichnis-Scan abgebrochen (Zeitbudget)"));
+      break;
+    }
     File e = root.openNextFile();
     if (!e) break;
     String n = String(e.name());
     if (n.startsWith("/")) n = n.substring(1);
     bool isDir = e.isDirectory();
+    uint32_t sz = isDir ? 0 : e.size();
     e.close();
     if (isDir) continue;
-    if (!isLogFile(n)) continue;
-    if (best.length() == 0 || n > best) best = n;
+    String key = logKey(n);
+    if (key.length() != 6) continue;
+    if (best.length() == 0 || key > bestKey) {
+      // Erster Fund oder ein neuerer Monat: der Dubletten-Zaehler gehoert zum
+      // gewaehlten Monat. Ohne das Zuruecksetzen zaehlt die
+      // Verzeichnisreihenfolge mit und es werden Dubletten gemeldet, die es
+      // gar nicht gibt (und das Tagesleeren bliebe dann grundlos aus).
+      best = n;
+      bestKey = key;
+      bestSize = sz;
+      sameMonth = 0;
+      continue;
+    }
+    if (key == bestKey) {
+      sameMonth++;
+      // Gleicher Monat: die GROESSERE Datei gewinnt. Rein alphabetisch wuerde
+      // ein 147-Byte-Stummel "WE2612.DAT" die echte 34-kB-Datei verdecken.
+      if (sz > bestSize) { best = n; bestSize = sz; }
+    }
   }
   root.close();
   return best;
 }
 
-bool isLogFile(const String& name) {
-  if (!name.startsWith(SD_PREFIX)) return false;
-  if (!name.endsWith(SD_SUFFIX)) return false;
-  if (name.length() != 10) return false; // WE2611.DAT
+// Monatsschluessel einer Logdatei: "WE2612.DAT" und "WE2612~1.DAT" -> "WE2612".
+// Der Regler schreibt die Datei mit Langnamen; lautete der 8.3-Alias deshalb
+// "WE2612~1.DAT", wurde die Datei bisher komplett verworfen (die alte Pruefung
+// verlangte exakt 10 Zeichen) - der ESP blieb dann auf dem Vormonat stehen.
+String logKey(const String& name) {
+  const uint8_t p = (uint8_t)strlen(SD_PREFIX);
+  if (name.length() < p + 5) return String("");
+  if (!name.startsWith(SD_PREFIX)) return String("");
+  if (!name.endsWith(SD_SUFFIX)) return String("");
+  if (name.indexOf('.') < 0) return String("");
+  for (uint8_t i = p; i < p + 4; i++) if (!isDigit(name[i])) return String("");
+  return name.substring(0, p + 4);
+}
+
+
+// Alte Monatsdateien werden NICHT mehr geloescht: Loeschen ist ein
+// Schreibzugriff auf die Karte, die der Regler gerade benutzt, und kann mit ihm
+// kollidieren. Bei ~1 MB pro Monat sammelt die 2-GB-Karte Jahrhunderte.
+
+// Karte neu initialisieren. SdFat haelt die Volume-Geometrie (FAT-Start,
+// Root-Verzeichnis, Cluster) im RAM. Wird die Karte im laufenden Betrieb
+// formatiert/gewechselt, ist dieser Zustand veraltet; SD.begin() liest ihn neu
+// ein. r11 hatte dafuer gar keinen Pfad (SD.begin() lief nur, wenn sdMounted
+// schon false war) - nach dem Kartenwechsel blieb der ESP stehen, obwohl auf
+// der Karte laengst geschrieben wurde.
+bool remountSd(const char* reason) {
+  // Backoff: direkt nach dem Formatieren ist die Karte erst einmal leer. Ohne
+  // Backoff wuerde der ESP sie alle ~12 s neu initialisieren und jedes Mal
+  // eine Meldung schicken. Nach einem erfolgreichen Open wird zurueckgesetzt.
+  // Rueckgabe false = es wurde NICHTS angestossen (Backoff laeuft noch).
+  if (nextRemountMs != 0 && (int32_t)(millis() - nextRemountMs) < 0) return false;
+  Serial.print(F("[SD] Re-Mount: "));
+  Serial.println(reason);
+  // Kein SD.end(): das gibt es im ESP8266-Core 2.4.0 nicht. Ein erneutes
+  // SD.begin() ruft card.init() + volume.init() auf und liest den FAT-Baum
+  // dadurch wirklich neu ein - genau das fehlte nach dem Kartenwechsel.
+  sdMounted = false;
+  sdBackoff = 15000UL;
+  sdNextTry = millis() + 2000UL;
+  currentLogFile = "";
+  activeDupCount = 0;
+  lastTailLine = "";
+  tailPublishPending = true;
+  lastProgressPos = 0;
+  lastPosProgressMs = millis();
+  remountDelayMs = (remountDelayMs == 0) ? 5000UL : remountDelayMs * 2UL;
+  // Max 1 min: nach dem Zurueckstecken der Karte soll es schnell weitergehen,
+  // ohne dass ein dauerhaft kaputter Zustand im 5-s-Takt Meldungen schickt.
+  if (remountDelayMs > 60000UL) remountDelayMs = 60000UL;
+  nextRemountMs = millis() + remountDelayMs;
+  if (mqtt.connected()) {
+    String m = String("{\"sd\":\"remount\",\"reason\":\"") + reason + "\"}";
+    mqtt.publish(MQTT_TOPIC_STATUS, m.c_str(), false);
+  }
   return true;
 }
 
-// Loescht alles was NICHT der aktuelle Monat ist, z.B. im Dezember das WE2611.DAT.
-// Die aktuelle Datei wird nie angefasst.
-void cleanupOldMonthFiles(const String& keep) {
-  File root = SD.open("/");
-  if (!root) return;
-  if (!root.isDirectory()) { root.close(); return; }
-  while (true) {
-    File e = root.openNextFile();
-    if (!e) break;
-    String n = String(e.name());
-    // SD-Lib liefert teils mit / vorne
-    if (n.startsWith("/")) n = n.substring(1);
-    bool isDir = e.isDirectory();
-    uint32_t groesse = isDir ? 0 : e.size();
-    e.close();
-    if (isDir) continue;
-    if (!isLogFile(n)) continue;
-    // Nur Dateien AELTER als der aktuelle Monat loeschen (WEYYMM ist
-    // sortierbar) - bei falscher Uhr kann so nie der neue Monat weg.
-    if (n >= keep) continue;
-    // Nichts wegwerfen, was noch nicht per MQTT raus ist: geloescht wird nur
-    // eine leere Datei oder die alte Monatsdatei, die beim Wechsel komplett
-    // gelesen war (size <= gemerkte Leseposition). Sonst bleibt sie liegen.
-    bool sicher = (groesse == 0) ||
-                  (rotOldKnown && n == rotOldFile && groesse <= rotOldPos);
-    if (!sicher) {
-      Serial.print(F("[SD] Alter Monat BEHALTEN (noch nicht gesendet): "));
-      Serial.print(n);
-      Serial.print(F(" size="));
-      Serial.println(groesse);
-      static String gemeldet = "";
-      if (gemeldet != n) {
-        gemeldet = n;
-        String keepMsg = String("{\"kept\":\"") + n + "\",\"size\":" + String(groesse) + "}";
-        mqtt.publish(MQTT_TOPIC_STATUS, keepMsg.c_str(), false);
-      }
-      yield();
-      continue;
-    }
-    Serial.print(F("[SD] Alter Monat, loesche: "));
-    Serial.println(n);
-    if (SD.remove(n.c_str())) {
-      String msg = String("{\"deleted\":\"") + n + "\",\"keep\":\"" + keep + "\"}";
-      mqtt.publish(MQTT_TOPIC_STATUS, msg.c_str(), false);
-    } else {
-      Serial.print(F("[SD] Loeschen fehlgeschlagen: "));
-      Serial.println(n);
-    }
-    yield();
+// Ein einzelner fehlgeschlagener Zugriff ist normal (Bus gerade belegt).
+// Zwei fehlgeschlagene Versuche hintereinander heissen: der Kartenzustand
+// haengt. Dann sofort neu mounten, statt bis zu 30 min (SD_STALL_MS) auf den
+// Not-Neustart zu warten.
+void noteSdFailure(const char* reason) {
+  if (++sdFailStreak < 2) {
+    Serial.print(F("[SD] Zugriff fehlgeschlagen ("));
+    Serial.print(reason);
+    Serial.println(F("), naechster Versuch"));
+    return;
   }
-  root.close();
+  sdFailStreak = 0;
+  remountSd(reason);
 }
 
 void updateActiveFile() {
@@ -1559,50 +1773,119 @@ void updateActiveFile() {
   // eine leere Datei angelegt, waehrend der Regler in WE<neu> schreibt.
   // Deshalb: die neueste vorhandene WEJJMM.DAT auf der Karte ist die aktive.
   static uint32_t lastScanMs = 0;
-  bool needScan = (currentLogFile.length() == 0) ||
-                  (millis() - lastScanMs >= 300000UL) ||
-                  !SD.exists(currentLogFile.c_str());
-  if (!needScan) return;
+  // Das Verzeichnis nur lesen, wenn es einen Grund gibt:
+  //  - noch keine aktive Datei (Boot, nach Re-Mount, nach Fehler)
+  //  - Monatswechsel (der Regler legt am 1. eine neue WEJJMM.DAT an)
+  // Frueher lief der Scan alle 5 min. Am 03.12. begann der Ausfall in jedem
+  // Zyklus genau 10 min nach dem Boot - exakt beim dritten Scan; danach half
+  // nur der 30-min-Not-Neustart (die 20-30-min-Luecken). Das ist die
+  // wahrscheinlichste Ursache: ein Scan ist ein zusaetzlicher Zugriff auf
+  // denselben fragilen Bus und wird deshalb nicht mehr periodisch gemacht.
+  // Faellt die Datei weg, merkt das der open()-Pfad und mountet neu
+  // (currentLogFile wird dabei leer -> Scan).
+  bool noFile = (currentLogFile.length() == 0);
+  bool monatsWechsel = false;
+  String monatsDatei = monthFilenameForLocal();
+  if (!noFile && monatsDatei.length() > 0) {
+    monatsWechsel = (logKey(monatsDatei) != logKey(currentLogFile));
+  }
+  if (!noFile && !monatsWechsel) return;
+  // Auch bei fehlender Datei nur alle 30 s suchen: nach dem Formatieren lief
+  // sonst 12x pro Minute ein Verzeichnis-Walk - genau die Zugriffslast, die
+  // den Kartenzustand zerlegt. Der Regler legt die Datei ohnehin erst beim
+  // naechsten 10-min-Schreiben an.
+  uint32_t sinceScan = (lastScanMs == 0) ? 0xFFFFFFFFUL : (millis() - lastScanMs);
+  if (sinceScan < 30000UL) return;
   lastScanMs = millis();
-  String neu = newestLogFileOnCard();
-  if (neu.length() == 0) neu = monthFilenameForLocal();   // Regler hat noch keine
-  if (neu.length() == 0) return;
+  uint32_t scanSize = 0;
+  uint16_t sameMonth = 0;
+  bool scanOk = false;
+  String neu = newestLogFileOnCard(scanSize, sameMonth, scanOk);
+  activeDupCount = sameMonth;
+  if (!scanOk) {
+    // Karte antwortet nicht (Bus belegt/kaputter Verzeichniseintrag). Den
+    // Namen NICHT raten - sonst bleibt das Geraet auf einer Datei stehen, die
+    // es nie oeffnen kann.
+    Serial.println(F("[SD] Verzeichnis nicht lesbar"));
+    activeDupCount = 1;   // Verzeichnis unbekannt -> Tagesleeren blockieren
+    if (++noFileStreak >= 3) { noFileStreak = 0; remountSd("scan_failed"); }
+    return;
+  }
+  if (sameMonth > 0) {
+    // Mehrere Dateien desselben Monats: das kann ein heiles FAT nicht - es
+    // heisst, zwei Schreiber waren im Spiel (ESP-Altversion + Regler). Die
+    // groesste ist die echte, aber der Nutzer soll es wissen.
+    static String dupGemeldet = "";
+    static uint32_t dupGemeldetMs = 0;
+    // Einmal reicht nicht: solange die Dublette auf der Karte liegt, bleibt das
+    // Tagesleeren aus (mehrdeutiger Name). Darum alle 6 h erneut erinnern.
+    if (dupGemeldet != neu || (millis() - dupGemeldetMs) > 21600000UL) {
+      dupGemeldet = neu;
+      dupGemeldetMs = millis();
+      String m = String("{\"dup_file\":\"") + neu + "\",\"size\":" +
+                 String(scanSize) + ",\"count\":" + String(sameMonth + 1) +
+                 ",\"clear\":\"blocked\"}";
+      mqtt.publish(MQTT_TOPIC_STATUS, m.c_str(), false);
+      Serial.print(F("[SD] WARNUNG: mehrere Dateien fuer denselben Monat, nutze "));
+      Serial.print(neu);
+      Serial.print(F(" ("));
+      Serial.print(scanSize);
+      Serial.println(F(" Byte) - Karte pruefen!"));
+    }
+  }
+  if (neu.length() == 0) {
+    // Keine WEJJMM.DAT gefunden. Nach Formatieren/Kartenwechsel haelt die
+    // SD-Library noch den alten FAT-Baum im RAM und sieht die neue Datei nie.
+    // Darum neu mounten - aber hoechstens alle 5 min. Ein Dauer-Mount im
+    // 30-s-Takt waere genau die Zugriffslast, die wir vermeiden wollen.
+    if (noFileStreak == 0) Serial.println(F("[SD] keine Logdatei auf der Karte"));
+    noFileStreak = 1;
+    static uint32_t lastNoFileRemountMs = 0;
+    if (lastNoFileRemountMs == 0 || (millis() - lastNoFileRemountMs) > 300000UL) {
+      lastNoFileRemountMs = millis();
+      remountSd("no_logfile");
+    }
+    return;
+  }
+  noFileStreak = 0;
   if (neu == currentLogFile) return;
-  bool ersterName = (currentLogFile.length() == 0);
   Serial.print(F("[SD] Aktive Datei: "));
   Serial.print(currentLogFile);
   Serial.print(F(" -> "));
   Serial.println(neu);
-  // Leseposition der ALTEN Datei merken, bevor sie auf 0 gesetzt wird:
-  // der Cleanup entscheidet damit, ob die alte Datei weg darf.
-  rotOldFile = currentLogFile;
-  rotOldPos = loadReadPosition();
-  rotOldKnown = !ersterName;
   currentLogFile = neu;
-  // Neue Datei = von vorn lesen. Beim allerersten Namen (nach dem Boot) bleibt
-  // die gespeicherte Position stehen - sie gehoert schon zu dieser Datei.
-  if (!ersterName) saveReadPosition(0);
+  // Die Leseposition gehoert zu EINER Datei. Heisst die aktive Datei anders
+  // als beim letzten Lauf, ist die gespeicherte Position wertlos -> bei 0
+  // anfangen. Der Name wird mitgespeichert, damit ein normaler Neustart die
+  // Position NICHT verwirft.
+  String gemerkt = loadActiveFileName();
+  if (neu != gemerkt) {
+    saveReadPosition(0);
+    saveActiveFileName(neu);
+    Serial.println(F("[SD] neue Datei -> Leseposition 0"));
+  }
+  // Der Tail-Zwischenspeicher gehoert zur alten Datei: sonst gilt die erste
+  // Zeile der neuen Datei als "schon gesendet" und die Werte kommen nie an.
+  lastTailLine = "";
+  tailPartialWarned = false;
+  tailPublishPending = true;
+  {
+    String m = String("{\"file\":\"") + neu + "\",\"size\":" + String(scanSize) + "}";
+    if (mqtt.connected()) mqtt.publish(MQTT_TOPIC_STATUS, m.c_str(), false);
+  }
 }
 
-bool resetFile() {
-  Serial.println(F("[SD] Reset: Datei wird geleert..."));
-  updateActiveFile();
-  if (SD.exists(currentLogFile.c_str())) {
-    if (!SD.remove(currentLogFile.c_str())) {
-      Serial.println(F("[SD] FEHLER: remove() schlug fehl"));
-      return false;
-    }
+bool warnFileTooBig() {
+  // Absichtlich ohne Schreibzugriff: der ESP leert/kuerzt die Datei nicht mehr
+  // (siehe Sperr-Hinweis oben). Wird nur noch aufgerufen, wenn die Datei
+  // wirklich 1,5 GB erreicht - und meldet das statt zu schreiben.
+  static uint32_t letzteMeldungMs = 0;
+  if (millis() - letzteMeldungMs > 3600000UL) {
+    letzteMeldungMs = millis();
+    Serial.println(F("[SD] Datei ueber 1,5 GB - es wird NICHT geleert (nur Lesen)"));
+    mqtt.publish(MQTT_TOPIC_STATUS, "{\"warn\":\"file_too_big\",\"write\":\"disabled\"}", false);
   }
-  File f = SD.open(currentLogFile.c_str(), FILE_WRITE);
-  if (!f) {
-    Serial.println(F("[SD] FEHLER: Datei konnte nicht neu angelegt werden"));
-    return false;
-  }
-  f.close();
-  saveReadPosition(0);
-  mqtt.publish(MQTT_TOPIC_STATUS, "{\"reset\":true,\"reason\":\"1.5GB erreicht, Datei geleert\"}");
-  Serial.println(F("[SD] Datei geleert, Position=0"));
-  return true;
+  return false;
 }
 
 // ---------- Setup / Loop ----------
@@ -1617,8 +1900,42 @@ void setup() {
   EEPROM.begin(EEPROM_SIZE);
   loadRuntimeFields();
 
+  // Haenger-Bremse: Das Flag wird beim Start gesetzt und erst geloescht, wenn
+  // der SD-Teil zwei Minuten am Stueck sauber lief. Steht es beim Boot noch,
+  // ist der letzte Lauf gestorben -> Zaehler hoch.
+  if (EEPROM.read(EEPROM_HANG_FLAG) == EEPROM_HANG_MAGIC) {
+    uint8_t c = EEPROM.read(EEPROM_HANG_COUNT);
+    if (c < 250) c++;
+    EEPROM.write(EEPROM_HANG_COUNT, c);
+    Serial.print(F("[WDT] letzter Lauf endete im Haenger, Serie: "));
+    Serial.println(c);
+  } else {
+    EEPROM.write(EEPROM_HANG_COUNT, 0);
+    Serial.println(F("[WDT] letzter Lauf war gesund"));
+  }
+  EEPROM.write(EEPROM_HANG_FLAG, EEPROM_HANG_MAGIC);
+  EEPROM.commit();
+  hangStreak = EEPROM.read(EEPROM_HANG_COUNT);
+  if (hangStreak >= 3) {
+    uint8_t stufe = hangStreak - 2;
+    if (stufe > 4) stufe = 4;
+    sdPauseMs = (uint32_t)stufe * SD_PAUSE_STEP_MS;
+    sdPauseStart = millis();
+    Serial.print(F("[WDT] SD-Pause fuer "));
+    Serial.print(sdPauseMs / 60000UL);
+    Serial.println(F(" min (MQTT bleibt aktiv)"));
+  }
+
+  lastCompactDay = loadCompactDay();
+  clearIneffective = (EEPROM.read(EEPROM_CLEAR_INEFF_ADDR) == 1);
+  Serial.print(F("[SD] zuletzt geleert am Tag: "));
+  Serial.print(lastCompactDay);
+  Serial.print(F(", Kuerzen wirkt: "));
+  Serial.println(clearIneffective ? F("nein") : F("ja"));
+
   pinMode(CS_SENSE_PIN, INPUT_PULLUP);
   attachInterrupt(CS_SENSE_PIN, onCsSenseFall, FALLING);
+  lastCsActivityMs = millis();
 
   WiFi.disconnect(true);   // alte AP-Daten aus dem SDK-Flash werfen (falscher Kanal!)
   connectWifi();
@@ -1633,10 +1950,12 @@ void setup() {
   // Hier noch NICHT auf die Karte schauen (SD ist im Setup nicht gemountet):
   // den echten Namen liest der erste Loop von der Karte.
   currentLogFile = "";
-  lastActiveFile = "";
   Serial.print(F("[SD] Monats-Datei (Ortszeit): "));
   Serial.println(monthFilenameForLocal());
   linesTotal = loadLinesTotal();
+  lastNewLineMs = millis();
+  Serial.print(F("[SD] gemerkte Datei: "));
+  Serial.println(loadActiveFileName());
   lastRefreshIso = nowIso();
   Serial.print(F("[CFG] linesTotal: "));
   Serial.println(linesTotal);
@@ -1651,7 +1970,7 @@ void setup() {
 
   Serial.print(F("[CFG] Datei: "));
   Serial.println(currentLogFile);
-  Serial.print(F("[CFG] Reset ab Bytes: "));
+  Serial.print(F("[CFG] Groessen-Warnung ab Bytes: "));
   Serial.println(MAX_FILE_SIZE_BYTES);
   Serial.print(F("[CFG] Start-Position: "));
   Serial.println(loadReadPosition());
@@ -1728,6 +2047,32 @@ void loop() {
     if (!mqtt.connected()) return;
   }
 
+  // SD-Sicherheitspause: nach mehreren Haengern in Folge den SD-Teil komplett
+  // auslassen. MQTT, Heartbeat und Status laufen weiter, damit das Geraet in
+  // Home Assistant sichtbar bleibt und sich selbst wieder herantastet -
+  // statt endlos in einen blockierenden Bus zu laufen.
+  if (sdPauseMs != 0) {
+    if ((int32_t)(millis() - sdPauseStart) < (int32_t)sdPauseMs) {
+      if (mqtt.connected() && (millis() - lastSdPauseMsg >= 300000UL)) {
+        lastSdPauseMsg = millis();
+        uint32_t rest = (sdPauseMs - (millis() - sdPauseStart)) / 1000UL;
+        String msg = String("{\"sd\":\"paused\",\"rest_s\":") + String(rest) +
+                     String(",\"hangs\":") + String(hangStreak) + "}";
+        mqtt.publish(MQTT_TOPIC_STATUS, msg.c_str(), false);
+        Serial.print(F("[WDT] SD pausiert, Rest "));
+        Serial.print(rest);
+        Serial.println(F(" s"));
+      }
+      delay(50);
+      return;
+    }
+    Serial.println(F("[WDT] SD-Pause vorbei, neuer Versuch"));
+    mqtt.publish(MQTT_TOPIC_STATUS, "{\"sd\":\"retry\"}", false);
+    sdPauseMs = 0;
+    lastSdOkMs = millis();
+    sdNextTry = millis();
+  }
+
   // Selbstheilung gegen haengende Schleifen: haengt canTakeBus() (CS_SENSE
   // dauerhaft LOW) oder der SD-Mount, bleibt MQTT "verbunden", es kommen
   // aber keine Werte mehr - genau das ist am 08.11. passiert (28 h Funkstille,
@@ -1760,9 +2105,21 @@ void loop() {
   }
   csSawFall = false;
 
+  // Selbstheilung Stufe 2 (siehe SD_RECOVER_MS): Der Bus ist gerade frei,
+  // aber seit 90 s wurde keine Datei mehr geoeffnet. Dann haengt der
+  // SD-Zustand (typisch nach einem Regler-Schreibzugriff) - neu mounten.
+  if (sdMounted && currentLogFile.length() > 0 && lastSdOkMs != 0 &&
+      (millis() - lastSdOkMs) > SD_RECOVER_MS) {
+    Serial.println(F("[SD] 90 s kein Zugriff, mounte neu"));
+    // Den 30-min-Wachhund NICHT hier zuruecksetzen: erst ein erfolgreicher
+    // SD.begin() unten gilt als Lebenszeichen. Sonst waere der Notausstieg
+    // dauerhaft maskiert, auch wenn der Re-Mount gar nicht klappt.
+    remountSd("sd_silent");
+    return;
+  }
+
   // Monatswechsel erkannt -> alte Monats-Datei loeschen
-  static String lastCleanupFile = "";
-  static uint32_t lastCleanupMs = 0;
+
 
   takeBus();
 
@@ -1783,45 +2140,160 @@ void loop() {
     }
     sdMounted = true;
     sdBackoff = 15000UL;
+    lastSdOkMs = millis();   // Karte wieder ansprechbar = Lebenszeichen
     Serial.println(F("[SD] Karte bereit"));
   }
 
   // Ab hier ist die Karte gemountet: echten Dateinamen des Reglers holen.
   updateActiveFile();
-  bool monthChanged = (lastCleanupFile != currentLogFile);
 
-  // Alte Monate loeschen: bei Monatswechsel sofort, sonst max 1x pro Stunde
-  if (monthChanged || (millis() - lastCleanupMs > 3600000UL)) {
-    cleanupOldMonthFiles(currentLogFile);
-    lastCleanupFile = currentLogFile;
-    lastCleanupMs = millis();
+  if (!sdMounted) {
+    // remountSd() wurde angefordert (Karte gewechselt/formatiert).
+    releaseBus();
+    return;
   }
-
-  if (!SD.exists(currentLogFile.c_str())) {
-    // NICHT selbst anlegen: die Datei gehoert dem Regler. Ein vom ESP
-    // erzeugtes leeres WEJJMM.DAT hat schon einmal die echte Datei verdeckt
-    // (Monatswechsel in UTC). Wir warten, bis der Regler schreibt.
-    Serial.print(F("[SD] Datei noch nicht da: "));
-    Serial.println(currentLogFile);
+  if (currentLogFile.length() == 0) {
+    // updateActiveFile() hat keine Datei gefunden und kuemmert sich bereits um
+    // den Re-Mount. NICHT selbst anlegen: die Datei gehoert dem Regler. Ein
+    // vom ESP erzeugtes leeres WEJJMM.DAT hat schon einmal die echte Datei
+    // verdeckt (Monatswechsel in UTC).
     releaseBus();
     return;
   }
 
+  // Wachhund gegen "FAT im RAM ist alt": 13 min ohne neue Zeile -> Karte neu
+  // mounten. Der Regler schreibt alle 10 min; laenger als das ist immer ein
+  // Fehler und kostet nur einen Mount (kein Schreibzugriff).
+  if (lastNewLineMs != 0 && (millis() - lastNewLineMs) > SD_NO_DATA_REMOUNT_MS) {
+    // Timer nur bei wirklich angestossenem Re-Mount zuruecksetzen - sonst
+    // verschiebt ein Backoff den naechsten Versuch um volle 13 min.
+    if (remountSd("no_new_data_13min")) {
+      lastNewLineMs = millis();
+      releaseBus();
+      return;
+    }
+  }
+
+  // open() ist der einzige Zugriff pro Poll. SD.exists() davor war ein
+  // zweiter Zugriff auf denselben Kartenzustand und fuehrte bei einem Fehler
+  // in einen Pfad ohne Re-Mount.
   File f = SD.open(currentLogFile.c_str(), FILE_READ);
   if (!f) {
-    // Karte/Dateisystem hat sich verschluckt -> beim naechsten Mal neu mounten
-    Serial.println(F("[SD] open() fehlgeschlagen, mounte neu"));
-    sdMounted = false;
-    sdNextTry = millis() + 5000UL;
+    // Karte/Dateisystem hat sich verschluckt -> nach zwei Fehlversuchen neu
+    // mounten. Ueber remountSd(), damit auch hier der Backoff gilt.
+    noteSdFailure("open_failed");
     releaseBus();
     return;
   }
 
+  sdFailStreak = 0;
   lastSdOkMs = millis();
+  // Karte wieder sauber im Zugriff -> Backoff zuruecksetzen.
+  remountDelayMs = 0;
+  nextRemountMs = 0;
+  // Zwei Minuten SD-Betrieb ohne Haenger = der Boot war in Ordnung. Flag und
+  // Zaehler loeschen, sonst wuerde die Pause irgendwann bei jedem Start greifen.
+  if (hangStreak != 0 && millis() > 120000UL) {
+    EEPROM.write(EEPROM_HANG_FLAG, 0);
+    EEPROM.write(EEPROM_HANG_COUNT, 0);
+    EEPROM.commit();
+    hangStreak = 0;
+    Serial.println(F("[WDT] SD stabil, Haenger-Zaehler geloescht"));
+  }
   uint32_t fileSize = f.size();
+  // Gleicher Dateiname, aber neu angelegt (Karte formatiert): die Datei ist
+  // kleiner als beim letzten Lauf -> gespeicherte Position ist wertlos. Ohne
+  // diese Pruefung wuerden Zeilen still uebersprungen, sobald die neue Datei
+  // schon ueber die alte Position hinausgewachsen ist.
+  {
+    uint32_t knownSize = loadLastKnownSize();
+    // Groesse hoechstens alle 10 min merken (EEPROM-Schonung); beim ersten
+    // Lauf nach dem Boot sofort.
+    static uint32_t lastSizeSavedMs = 0;
+    bool sizeSaved = false;
+    if (knownSize != 0 && fileSize < knownSize) {
+      Serial.print(F("[SD] Datei kleiner als zuletzt ("));
+      Serial.print(knownSize);
+      Serial.print(F(" -> "));
+      Serial.print(fileSize);
+      Serial.println(F(" Byte), Position 0"));
+      saveReadPosition(0);
+      lastTailLine = "";
+      tailPublishPending = true;
+      // Sofort merken: sonst feuert dieser Zweig bis zu 10 min lang bei jedem
+      // Poll (EEPROM-Commit + komplettes Re-Publish alle 20 s), z.B. nach
+      // jedem Tagesleeren.
+      saveLastKnownSize(fileSize);
+      lastSizeSavedMs = millis();
+      sizeSaved = true;
+      knownSize = fileSize;
+    }
+    if (!sizeSaved && fileSize != knownSize &&
+        (lastSizeSavedMs == 0 || (millis() - lastSizeSavedMs) > 600000UL)) {
+      saveLastKnownSize(fileSize);
+      lastSizeSavedMs = millis();
+    }
+  }
+  // 0-Byte-Datei: genau so sieht ein veralteter FAT-Eintrag nach einem
+  // Kartenwechsel aus (die alte Datei war leer). Nicht 30 min auf den
+  // Wachhund warten, sondern nach 2 min neu mounten - hoechstens zweimal,
+  // danach uebernimmt der 30-min-Wachhund. Ein echter Neustart mit neuer
+  // Karte findet hier also sofort wieder Werte.
+  static uint8_t emptyRemounts = 0;
+  if (fileSize > 0) emptyRemounts = 0;
+  // Nur zaehlen, wenn der Backoff einen Remount ueberhaupt zulaesst - sonst
+  // waeren die zwei Schnellversuche verbraucht, ohne dass je gemountet wurde.
+  bool remountAllowed = (nextRemountMs == 0) ||
+                        ((int32_t)(millis() - nextRemountMs) >= 0);
+  // clearVerifyBefore != 0: gerade absichtlich geleert (O_TRUNC), das Feld wird
+  // erst nach ~11 min zurueckgesetzt - solange ist 0 Byte normal.
+  if (fileSize == 0 && clearVerifyBefore == 0 && remountAllowed &&
+      emptyRemounts < 2 && lastNewLineMs != 0 &&
+      (millis() - lastNewLineMs) > 120000UL) {
+    emptyRemounts++;
+    Serial.println(F("[SD] Datei 0 Byte seit 2 min, mounte neu"));
+    f.close();
+    lastNewLineMs = millis();
+    remountSd("empty_file");
+    releaseBus();
+    return;
+  }
   static uint32_t prevFileSize = 0xFFFFFFFFUL;
   fileSizeStable = (prevFileSize == fileSize);
   prevFileSize = fileSize;
+  // Kontrolle nach dem Tagesleeren: erst nach ~11 Minuten messen, damit ein
+  // Schreibvorgang des Reglers mit drin ist. Bleibt die Groesse gleich, hat das
+  // Kuerzen nichts gebracht (der Regler schreibt an seiner alten Position
+  // weiter) - dann sieht man das hier, statt es zu vermuten.
+  if (clearVerifyBefore != 0 && (millis() - clearVerifyAt) > 660000UL) {
+    bool geschrumpft = (fileSize < clearVerifyBefore);
+    String st = String("{\"cleared_done\":true,\"before\":") +
+                String(clearVerifyBefore) + ",\"after\":" + String(fileSize) +
+                ",\"shrunk\":" + (geschrumpft ? "true" : "false") + "}";
+    mqtt.publish(MQTT_TOPIC_STATUS, st.c_str(), false);
+    Serial.print(F("[SD] Kontrolle Leeren: vorher "));
+    Serial.print(clearVerifyBefore);
+    Serial.print(F(" Byte, jetzt "));
+    Serial.println(fileSize);
+    if (!geschrumpft && !clearIneffective) {
+      // Der Regler schreibt an seiner alten Position weiter -> das Kuerzen
+      // bringt fuer die Kartengroesse nichts. Also nicht staendig wiederholen:
+      // Groessen-Trigger aus, es bleibt beim 1x pro Tag. Sichtbar machen.
+      clearIneffective = true;
+      EEPROM.write(EEPROM_CLEAR_INEFF_ADDR, 1);   // muss Neustart ueberleben
+      EEPROM.commit();
+      mqtt.publish(MQTT_TOPIC_STATUS,
+                   "{\"clear\":\"ineffective\",\"reason\":\"regler schreibt an alter position weiter\"}",
+                   false);
+      Serial.println(F("[SD] Leeren bringt keine Groesse - ab jetzt nur noch 1x pro Tag"));
+    } else if (geschrumpft && clearIneffective) {
+      clearIneffective = false;
+      EEPROM.write(EEPROM_CLEAR_INEFF_ADDR, 0);
+      EEPROM.commit();
+      Serial.println(F("[SD] Leeren wirkt wieder - Groessen-Trigger ist aktiv"));
+    }
+    clearVerifyBefore = 0;
+  }
   uint32_t lastPos = loadReadPosition();
   // Fortschritts-Waechter: Die Datei laesst sich oeffnen, aber die
   // Leseposition kommt nicht voran (der alte SD_STALL greift hier NICHT,
@@ -1860,12 +2332,10 @@ void loop() {
     refreshFromTail();
   }
 
-  if (fileSize >= MAX_FILE_SIZE_BYTES) {
-    f.close();
-    resetFile();
-    releaseBus();
-    return;
-  }
+  // Kein Abbruch mehr bei MAX_FILE_SIZE_BYTES: frueher wurde die Datei dann
+  // geleert (Schreibzugriff). Jetzt wird nur einmal pro Stunde gewarnt und
+  // ganz normal weitergelesen.
+  if (fileSize >= MAX_FILE_SIZE_BYTES) warnFileTooBig();
 
   if (lastPos > fileSize) {
     // Datei wurde geleert/neu angelegt (Rotation, Karte war im PC): die
